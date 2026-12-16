@@ -226,15 +226,26 @@ std::string &operator--(std::string &s) {
 
 const int bignumber = 1000;
 
+// PrepBBCore keeps the data of every section (atoms, bonds, angles,
+// impropers, dihedrals) separately. A section works on a local copy that is
+// indexed by position, so "undo" simply overwrites an entry, and the section
+// is only stored when it is completed. "goback" leaves the section without
+// storing it, and re-entering a section rebuilds it from scratch. The building
+// block is assembled from the stored sections only when it is written.
 class PrepBBCore {
 private:
-  gcore::BbSolute *bbs{nullptr};
+  std::string resname;
+  std::vector<gcore::AtomTopology> atoms;
+  std::vector<gcore::Bond> bonds;
+  std::vector<gcore::Angle> angles;
+  std::vector<gcore::Improper> impropers;
+  std::vector<gcore::Dihedral> dihedrals;
+  // IACs of the graph vertices before any were assigned by the user
+  std::vector<int> graph_iac0;
 
 public:
-  explicit PrepBBCore(const std::string &name) : bbs{new gcore::BbSolute} {
-    bbs->setResName(name.substr(0, name.size() - 1));
-  }
-  ~PrepBBCore() { delete bbs; }
+  explicit PrepBBCore(const std::string &name)
+      : resname{name.substr(0, name.size() - 1)} {}
 
   void addAtom2BB(const std::vector<int> &order,
                   const std::vector<std::string> &atom_name, bool interact,
@@ -265,10 +276,52 @@ void PrepBBCore::addAtom2BB(
     utils::FfExpertGraph *graph, const gcore::GromosForceField &gff,
     const std::vector<gcore::Bond> &bond, const std::map<int, int> &newnum,
     const std::set<int> &aro, const std::set<int> &bt_aro) {
-  double totcharge = 0;
-  int numchargegroup = 0;
+  const int numatoms = static_cast<int>(order.size());
+  std::vector<gcore::AtomTopology> work(numatoms);
+
+  // the IACs stored in the graph are used for the substructure matching:
+  // reset them to their original values whenever atoms are (re)entered
+  if (has_graph) {
+    if (graph_iac0.empty()) {
+      for (int k = 0; k < numatoms; ++k) {
+        graph_iac0.push_back(graph->vertices()[order[k]].iac);
+      }
+    }
+    for (int k = 0; k < numatoms; ++k) {
+      graph->vertices()[order[k]].iac = graph_iac0[k];
+    }
+  }
+
   int i = 0;
-  while (i < static_cast<int>(order.size())) {
+  const auto undo = [&]() {
+    if (i > 0) {
+      std::cerr << YELLOW << "\nUndo: going back to previous atom\n\n"
+                << RESET;
+      --i;
+    } else {
+      std::cerr << YELLOW << "\nAlready at the first atom, cannot go back\n\n"
+                << RESET;
+    }
+    if (has_graph) {
+      for (int k = i; k < numatoms; ++k) {
+        graph->vertices()[order[k]].iac = graph_iac0[k];
+      }
+    }
+  };
+
+  while (i < numatoms) {
+    // charge group bookkeeping is derived from the atoms entered so far, so
+    // that it is always consistent with them (also after an undo)
+    double totcharge = 0.0;
+    int numchargegroup = 0;
+    for (int k = 0; k < i; ++k) {
+      totcharge += work[k].charge();
+      ++numchargegroup;
+      if (work[k].chargeGroup() == 1) {
+        totcharge = 0.0;
+        numchargegroup = 0;
+      }
+    }
     std::string aname = atom_name[order[i]].substr(0, 1);
     int mass = 0;
     int iac = 0;
@@ -391,15 +444,7 @@ void PrepBBCore::addAtom2BB(
 
       std::string line = cmd::getLine(prompt.str());
       if (line == "undo") {
-        if (i > 0) {
-          std::cerr << YELLOW << "\nUndo: going back to previous atom\n\n"
-                    << RESET;
-          --i;
-        } else {
-          std::cerr << YELLOW
-                    << "\nAlready at the first atom, cannot go back\n\n"
-                    << RESET;
-        }
+        undo();
         continue;
       }
 
@@ -409,7 +454,7 @@ void PrepBBCore::addAtom2BB(
 
       if (iac < 0 || iac >= gff.numAtomTypeNames()) {
         std::cerr << RED << "This IAC (" << iac + 1 << ") is not "
-                  << "defined in the given parameter file" << RESET;
+                  << "defined in the given parameter file\n" << RESET;
         continue;
       }
 
@@ -447,15 +492,7 @@ void PrepBBCore::addAtom2BB(
 
       line = cmd::getLine("Give Masstype: ");
       if (line == "undo") {
-        if (i > 0) {
-          std::cerr << YELLOW << "\nUndo: going back to previous atom\n\n"
-                    << RESET;
-          --i;
-        } else {
-          std::cerr << YELLOW
-                    << "\nAlready at the first atom, cannot go back\n\n"
-                    << RESET;
-        }
+        undo();
         continue;
       }
 
@@ -466,7 +503,7 @@ void PrepBBCore::addAtom2BB(
 
       if (gff.findMass(mass) == 0.0) {
         std::cerr << RED << "This Masstype (" << mass + 1 << ") is "
-                  << "not defined in the parameter file\n";
+                  << "not defined in the parameter file\n" << RESET;
         continue;
       }
 
@@ -583,15 +620,7 @@ void PrepBBCore::addAtom2BB(
 
       line = cmd::getLine("Give Charge: ");
       if (line == "undo") {
-        if (i > 0) {
-          std::cerr << YELLOW << "\nUndo: going back to previous atom\n\n"
-                    << RESET;
-          --i;
-        } else {
-          std::cerr << YELLOW
-                    << "\nAlready at the first atom, cannot go back\n\n"
-                    << RESET;
-        }
+        undo();
         continue;
       }
 
@@ -621,11 +650,6 @@ void PrepBBCore::addAtom2BB(
       zeroone.insert(1);
       cmd::getValueFromSet<int>(chargegroup, zeroone,
                                 "Give Chargegroup code (0/1): ");
-
-      if (chargegroup == 1) {
-        numchargegroup = 0;
-        totcharge = 0.0;
-      }
     }
 
     // done gathering data. Prepare atom
@@ -635,7 +659,6 @@ void PrepBBCore::addAtom2BB(
     a_top.setIac(iac);
     a_top.setCharge(charge);
     a_top.setChargeGroup(chargegroup);
-    bbs->setResNum(i, 0);
     // It is a building block -> 14 exclusions are not strictly necessary
     // but in the case of aromaticity we might need it
     std::set<int> exclusions;
@@ -688,9 +711,10 @@ void PrepBBCore::addAtom2BB(
       std::cerr << "\n\tDetermined exclusions and 1,4-exclusions.\n";
     }
 
-    bbs->addAtom(a_top);
+    work[i] = a_top;
     ++i;
   }
+  atoms = work;
 }
 
 bool PrepBBCore::addBond2BB(bool interact, const utils::FfExpert &exp,
@@ -713,14 +737,14 @@ bool PrepBBCore::addBond2BB(bool interact, const utils::FfExpert &exp,
   int i = 0;
   while (i < static_cast<int>(bondnew.size())) {
     if (interact) {
-      gcore::Bond iacbond(bbs->atom(bondnew[i][0]).iac(),
-                          bbs->atom(bondnew[i][1]).iac());
+      gcore::Bond iacbond(atoms.at(bondnew[i][0]).iac(),
+                          atoms.at(bondnew[i][1]).iac());
       std::cerr << BLUE
                 << "\n--------------------------------------------------------"
                 << "----------------------\n";
       std::cerr << "Considering bond " << bondnew[i][0] + 1 << " ("
-                << bbs->atom(bondnew[i][0]).name() << ")  -  "
-                << bondnew[i][1] + 1 << " (" << bbs->atom(bondnew[i][1]).name()
+                << atoms.at(bondnew[i][0]).name() << ")  -  "
+                << bondnew[i][1] + 1 << " (" << atoms.at(bondnew[i][1]).name()
                 << ")\n"
                 << RESET;
 
@@ -791,9 +815,9 @@ bool PrepBBCore::addBond2BB(bool interact, const utils::FfExpert &exp,
 
       bondnew[i].setType(bt - 1);
     }
-    bbs->addBond(bondnew[i]);
     ++i;
   }
+  bonds = bondnew;
   return false;
 }
 
@@ -817,16 +841,16 @@ bool PrepBBCore::addAngle2BB(bool interact, const utils::FfExpert &exp,
       int i1 = angle[1];
       int i2 = angle[2];
 
-      gcore::Angle iacangle(bbs->atom(i0).iac(), bbs->atom(i1).iac(),
-                            bbs->atom(i2).iac());
+      gcore::Angle iacangle(atoms.at(i0).iac(), atoms.at(i1).iac(),
+                            atoms.at(i2).iac());
 
       std::cerr << BLUE
                 << "\n--------------------------------------------------------"
                 << "----------------------\n";
       std::cerr << "Considering angle " << i0 + 1 << " ("
-                << bbs->atom(i0).name() << ")  -  " << i1 + 1 << " ("
-                << bbs->atom(i1).name() << ")  -  " << i2 + 1 << " ("
-                << bbs->atom(i2).name() << ")\n"
+                << atoms.at(i0).name() << ")  -  " << i1 + 1 << " ("
+                << atoms.at(i1).name() << ")  -  " << i2 + 1 << " ("
+                << atoms.at(i2).name() << ")\n"
                 << RESET;
 
       exp.iac2angle(iacangle, ocList);
@@ -896,9 +920,9 @@ bool PrepBBCore::addAngle2BB(bool interact, const utils::FfExpert &exp,
 
       angle.setType(bt - 1);
     }
-    bbs->addAngle(angle);
     ++i;
   }
+  angles = newangles;
   return false;
 }
 
@@ -918,21 +942,21 @@ bool PrepBBCore::addImproper2BB(bool interact, const utils::FfExpert &exp,
     auto &improper = newimpropers[i];
     if (interact) {
       int i0 = improper[0];
-      int i1 = improper[0];
-      int i2 = improper[0];
-      int i3 = improper[0];
+      int i1 = improper[1];
+      int i2 = improper[2];
+      int i3 = improper[3];
 
-      gcore::Improper iacimproper(bbs->atom(i0).iac(), bbs->atom(i1).iac(),
-                                  bbs->atom(i2).iac(), bbs->atom(i3).iac());
+      gcore::Improper iacimproper(atoms.at(i0).iac(), atoms.at(i1).iac(),
+                                  atoms.at(i2).iac(), atoms.at(i3).iac());
 
       std::cerr << BLUE
                 << "\n--------------------------------------------------------"
                 << "----------------------\n";
       std::cerr << "Considering improper " << i0 + 1 << " ("
-                << bbs->atom(i0).name() << ")  -  " << i1 + 1 << " ("
-                << bbs->atom(i1).name() << ")  -  " << i2 + 1 << " ("
-                << bbs->atom(i2).name() << ")  -  " << i3 + 1 << " ("
-                << bbs->atom(i3).name() << ")\n"
+                << atoms.at(i0).name() << ")  -  " << i1 + 1 << " ("
+                << atoms.at(i1).name() << ")  -  " << i2 + 1 << " ("
+                << atoms.at(i2).name() << ")  -  " << i3 + 1 << " ("
+                << atoms.at(i3).name() << ")\n"
                 << RESET;
 
       exp.iac2improper(iacimproper, ocList);
@@ -1014,9 +1038,9 @@ bool PrepBBCore::addImproper2BB(bool interact, const utils::FfExpert &exp,
       }
       improper.setType(bt - 1);
     }
-    bbs->addImproper(improper);
     ++i;
   }
+  impropers = newimpropers;
   return false;
 }
 
@@ -1039,16 +1063,16 @@ bool PrepBBCore::addDihedral2BB(bool interact, const utils::FfExpert &exp,
       int i1 = dihedral[1];
       int i2 = dihedral[2];
       int i3 = dihedral[3];
-      gcore::Dihedral iacdihedral(bbs->atom(i0).iac(), bbs->atom(i1).iac(),
-                                  bbs->atom(i2).iac(), bbs->atom(i3).iac());
+      gcore::Dihedral iacdihedral(atoms.at(i0).iac(), atoms.at(i1).iac(),
+                                  atoms.at(i2).iac(), atoms.at(i3).iac());
       std::cerr << BLUE
                 << "\n--------------------------------------------------------"
                 << "----------------------\n";
       std::cerr << "Considering dihedral " << i0 + 1 << " ("
-                << bbs->atom(i0).name() << ")  -  " << i1 + 1 << " ("
-                << bbs->atom(i1).name() << ")  -  " << i2 + 1 << " ("
-                << bbs->atom(i2).name() << ")  -  " << i3 + 1 << " ("
-                << bbs->atom(i3).name() << ")\n"
+                << atoms.at(i0).name() << ")  -  " << i1 + 1 << " ("
+                << atoms.at(i1).name() << ")  -  " << i2 + 1 << " ("
+                << atoms.at(i2).name() << ")  -  " << i3 + 1 << " ("
+                << atoms.at(i3).name() << ")\n"
                 << RESET;
 
       exp.iac2dihedral(iacdihedral, ocList);
@@ -1080,7 +1104,7 @@ bool PrepBBCore::addDihedral2BB(bool interact, const utils::FfExpert &exp,
                   << " : In case you want to go back to the previous dihedral\n"
                   << RESET;
         std::cerr << YELLOW << std::setw(10) << "goback"
-                  << " : In case you want to go back to Angle Parameters\n"
+                  << " : In case you want to go back to Improper Parameters\n"
                   << RESET;
       }
 
@@ -1089,7 +1113,7 @@ bool PrepBBCore::addDihedral2BB(bool interact, const utils::FfExpert &exp,
 
       std::string line = cmd::getLine(prompt.str());
       if (line == "goback") {
-        std::cerr << YELLOW << "\nUndo: going back to Angle Parameters\n\n"
+        std::cerr << YELLOW << "\nUndo: going back to Improper Parameters\n\n"
                   << RESET;
         return true;
       } else if (line == "undo") {
@@ -1121,9 +1145,9 @@ bool PrepBBCore::addDihedral2BB(bool interact, const utils::FfExpert &exp,
       }
       dihedral.setType(bt - 1);
     }
-    bbs->addDihedral(dihedral);
     ++i;
   }
+  dihedrals = newdihedrals;
   return false;
 }
 
@@ -1162,6 +1186,7 @@ public:
   void setBondedTerms();
   void clearBondedTerms();
   void printBB() { bbc->writeBB(); }
+  bool hasImpropers() const { return !newimpropers.empty(); }
 
   bool shouldGoBack() const { return goBack; }
   void setGoBack() { goBack = true; }
@@ -1466,9 +1491,28 @@ void PrepBBLogic::setBondedTerms() {
 }
 
 void PrepBBCore::writeBB() {
+  gcore::BbSolute bbs;
+  bbs.setResName(resname);
+  for (size_t i = 0; i < atoms.size(); ++i) {
+    bbs.setResNum(i, 0);
+    bbs.addAtom(atoms[i]);
+  }
+  for (const auto &b : bonds) {
+    bbs.addBond(b);
+  }
+  for (const auto &a : angles) {
+    bbs.addAngle(a);
+  }
+  for (const auto &im : impropers) {
+    bbs.addImproper(im);
+  }
+  for (const auto &d : dihedrals) {
+    bbs.addDihedral(d);
+  }
+
   std::ofstream fout("BUILDING.out");
   gio::OutBuildingBlock obb(fout);
-  obb.writeSingle(*bbs, gio::OutBuildingBlock::BBTypeSolute);
+  obb.writeSingle(bbs, gio::OutBuildingBlock::BBTypeSolute);
   fout.close();
   std::cerr << "\nBuilding block was written to BUILDING.out" << std::endl;
 }
@@ -1589,7 +1633,8 @@ void DihedralState::handle(Context *ctx) {
   ctx->getPrepBB()->addDihedral();
   if (ctx->getPrepBB()->shouldGoBack()) {
     ctx->getPrepBB()->clearGoBack();
-    ctx->setState(ctx->getAngleState());
+    ctx->setState(ctx->getPrepBB()->hasImpropers() ? ctx->getImproperState()
+                                                    : ctx->getAngleState());
   } else {
     ctx->requestExit();
   }

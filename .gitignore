@@ -20,3 +20,4 @@ gromos++/tags
 
 # test folder:
 /TEST
+/gromos++/compile_commands.json
